@@ -79,6 +79,10 @@ h2{font-size:1.5rem;font-weight:700;text-transform:uppercase}
 .selrow small,.chip small{display:block;color:var(--muted);font-size:.78rem;font-weight:400}
 .selrow small.backup{display:grid;gap:8px;border-top:1px solid var(--line);padding-top:14px}
 .backup.due .eyebrow{color:var(--bad)}
+.ghb{margin-top:10px;border-top:1px solid var(--line);padding-top:10px;display:grid;gap:8px}
+.ghb summary{cursor:pointer;font-weight:700}
+.ghb[open]{display:grid}
+.ghb input[type=text],.ghb input[type=password]{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;width:100%;margin-top:4px}
 .selrow small.warnq{color:var(--bad);font-weight:700}
 .step{display:flex;align-items:center;gap:6px}
 .step button{width:36px;height:36px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-size:1.2rem;cursor:pointer}
@@ -273,6 +277,19 @@ textarea{width:100%;min-height:120px;font:12px/1.4 ui-monospace,monospace;color:
         <input type="file" id="bkFile" accept=".json,application/json" hidden>
       </div>
       <div class="toast" id="bkToast"></div>
+      <details class="ghb" id="ghbBox">
+        <summary>Backup automatico su GitHub</summary>
+        <p class="note">Ogni giorno, alla prima apertura, l'app salva da sola i tuoi dati in un tuo repository GitHub <b>privato</b>. Se li perdi, li recuperi con un tocco. La chiave resta solo su questo telefono e vale anche per English Coach.</p>
+        <label class="note" for="ghRepo">Repository privato</label>
+        <input id="ghRepo" type="text" placeholder="andreamele1004-coder/app-backup" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <label class="note" for="ghToken">Chiave GitHub (fine-grained token)</label>
+        <input id="ghToken" type="password" placeholder="github_pat_…" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <div class="actions">
+          <button class="btn" id="ghSave" type="button">Salva e fai backup ora</button>
+          <button class="btn ghost" id="ghRestore" type="button">Ripristina da GitHub</button>
+        </div>
+        <div class="toast" id="ghToast"></div>
+      </details>
     </div>
     <p class="note">I dati restano solo su questo telefono. Il punteggio è una stima basata su principi generali di preparazione atletica, non una valutazione medica: in caso di dolore o infortunio senti un medico o un fisioterapista.</p>
   </section>
@@ -1253,8 +1270,63 @@ function bkInfo(){ const last=store('mr-lastBackup'), box=document.getElementByI
   box.classList.toggle('due', n>0&&(days==null||days>=7));
   el.textContent = last ? `Ultimo backup ${days===0?'oggi':days===1?'ieri':days+' giorni fa'}. ${days>=7?'È ora di farne uno nuovo.':''} I dati restano solo su questo telefono: se cancelli i dati dei siti in Chrome si perdono.`
     : `Nessun backup ancora (${n} giornate salvate). I dati restano solo su questo telefono: se cancelli i dati dei siti in Chrome si perdono.`; }
+function mdApply(j){ // unisce un backup ai dati presenti: le giornate già sul telefono hanno la precedenza
+  if(!j||j.app!=='matchday-ready'||!j.data) throw new Error('Questo file non è un backup di Matchday Ready.');
+  const cur=store('mr-history')||{}, inc=j.data['mr-history']||{}; store('mr-history',Object.assign({},inc,cur));
+  const dc=store('mr-drafts')||{}; store('mr-drafts',Object.assign({},j.data['mr-drafts']||{},dc));
+  ['mr-match','mr-profile'].forEach(k=>{ if(!store(k)&&j.data[k]) store(k,j.data[k]); });
+  store('mr-custom',Object.assign({},j.data['mr-custom']||{},store('mr-custom')||{}));
+  return Object.keys(inc).length;
+}
+function mdBackupData(){ const data={app:'matchday-ready',v:1,created:new Date().toISOString(),data:{}}; BK_KEYS.forEach(k=>{const v=store(k); if(v!=null) data.data[k]=v;}); return data; }
+/* ===== Backup automatico su GitHub (repository privato dell'utente) ===== */
+const GHB={
+  cfg(){ try{ return JSON.parse(localStorage.getItem('gh-backup')||'null')||{}; }catch(e){ return {}; } },
+  save(c){ try{ localStorage.setItem('gh-backup',JSON.stringify(c)); }catch(e){} },
+  on(){ const c=this.cfg(); return !!(c.token&&c.repo); },
+  async api(path,opt){ opt=opt||{}; const c=this.cfg();
+    return fetch('https://api.github.com/repos/'+c.repo+'/contents/'+path,Object.assign({cache:'no-store'},opt,{headers:Object.assign({'Authorization':'Bearer '+c.token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'},opt.headers||{})})); },
+  err(r,j){ return r.status===401?'Chiave GitHub non valida o scaduta.':r.status===404?'Repository non trovato: controlla il nome e che la chiave abbia accesso a quel repository.':r.status===403?'La chiave non ha il permesso di scrittura (Contents: Read and write).':(j&&j.message)||('Errore GitHub '+r.status); },
+  b64(s){ return btoa(unescape(encodeURIComponent(s))); },
+  async put(path,text,msg){
+    let sha, g;
+    try{ g=await this.api(path); }catch(e){ throw new Error('GitHub non raggiungibile: controlla la connessione.'); }
+    if(g.ok) sha=(await g.json()).sha; else if(g.status!==404) throw new Error(this.err(g));
+    const r=await this.api(path,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:msg,content:this.b64(text),sha})});
+    if(!r.ok){ const j=await r.json().catch(()=>null); throw new Error(this.err(r,j)); }
+    return true; },
+  async latest(dir){
+    let r; try{ r=await this.api(dir); }catch(e){ throw new Error('GitHub non raggiungibile: controlla la connessione.'); }
+    if(!r.ok) throw new Error(r.status===404?'Nessun backup trovato su GitHub (o repository non accessibile).':this.err(r));
+    const list=(await r.json()).filter(f=>f.type==='file'&&/\.json$/.test(f.name)).sort((a,b)=>a.name<b.name?1:-1);
+    if(!list.length) throw new Error('Nessun backup trovato su GitHub.');
+    const f=await this.api(list[0].path,{headers:{'Accept':'application/vnd.github.raw'}});
+    if(!f.ok) throw new Error(this.err(f));
+    return {name:list[0].name,data:JSON.parse(await f.text())}; },
+  today(){ const d=new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
+};
+
+function ghInfo(){ const el=document.getElementById('ghToast'); if(!el) return; let last=null; try{ last=localStorage.getItem('gh-last-md'); }catch(e){}
+  el.style.color='var(--muted)'; el.textContent=!GHB.on()?'Non configurato.':last?`Ultimo backup su GitHub: ${last.split('-').reverse().join('/')}.`:'Configurato.'; }
+async function ghBackup(silent){ const t=document.getElementById('ghToast'); if(!GHB.on()) return;
+  if(!silent){ t.style.color='var(--muted)'; t.textContent='Salvo su GitHub…'; }
+  try{ await GHB.put('matchday/backup_'+GHB.today()+'.json',JSON.stringify(mdBackupData()),'Backup Matchday '+GHB.today());
+    try{ localStorage.setItem('gh-last-md',GHB.today()); }catch(e){} store('mr-lastBackup',Date.now()); bkInfo(); ghInfo();
+    if(!silent){ t.style.color='var(--good)'; t.textContent='Backup salvato su GitHub.'; }
+  }catch(e){ t.style.color='var(--bad)'; t.textContent='Backup su GitHub non riuscito: '+e.message; }
+}
+(function(){ const c=GHB.cfg(); document.getElementById('ghRepo').value=c.repo||'andreamele1004-coder/app-backup'; document.getElementById('ghToken').value=c.token||''; ghInfo(); })();
+function ghRead(){ const repo=document.getElementById('ghRepo').value.trim().replace(/^https?:\/\/github\.com\//,'').replace(/\/$/,''), token=document.getElementById('ghToken').value.trim();
+  const t=document.getElementById('ghToast'); if(!/^[\w.-]+\/[\w.-]+$/.test(repo)||!token){ t.style.color='var(--bad)'; t.textContent='Scrivi il repository (nome-utente/nome-repo) e incolla la chiave.'; return false; }
+  GHB.save({repo,token}); return true; }
+document.getElementById('ghSave').onclick=()=>{ if(ghRead()) ghBackup(false); };
+document.getElementById('ghRestore').onclick=async()=>{ const t=document.getElementById('ghToast'); if(!ghRead()) return;
+  t.style.color='var(--muted)'; t.textContent='Cerco l\'ultimo backup su GitHub…';
+  try{ const b=await GHB.latest('matchday'), n=mdApply(b.data); t.style.color='var(--good)'; t.textContent=`Ripristinate ${n} giornate da ${b.name}. Ricarico l'app…`; setTimeout(()=>location.reload(),1500); }
+  catch(e){ t.style.color='var(--bad)'; t.textContent=e.message; } };
+setTimeout(()=>{ let last=null; try{ last=localStorage.getItem('gh-last-md'); }catch(e){} if(GHB.on()&&last!==GHB.today()) ghBackup(true); },4000);
 document.getElementById('bkSave').onclick=()=>{
-  const data={app:'matchday-ready',v:1,created:new Date().toISOString(),data:{}}; BK_KEYS.forEach(k=>{const v=store(k); if(v!=null) data.data[k]=v;});
+  const data=mdBackupData();
   const t=document.getElementById('bkToast');
   try{ const blob=new Blob([JSON.stringify(data)],{type:'application/json'}); const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
     a.download=`matchday-backup_${iso(new Date())}.json`; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),3000);
@@ -1263,12 +1335,8 @@ document.getElementById('bkSave').onclick=()=>{
 };
 document.getElementById('bkFile').onchange=e=>{
   const f=e.target.files[0], t=document.getElementById('bkToast'); if(!f) return;
-  const rd=new FileReader(); rd.onload=()=>{ try{ const j=JSON.parse(rd.result); if(j.app!=='matchday-ready'||!j.data) throw 0;
-      const cur=store('mr-history')||{}, inc=j.data['mr-history']||{}; store('mr-history',Object.assign({},inc,cur)); // le giornate già presenti hanno la precedenza
-      const dc=store('mr-drafts')||{}; store('mr-drafts',Object.assign({},j.data['mr-drafts']||{},dc));
-      ['mr-match','mr-profile'].forEach(k=>{ if(!store(k)&&j.data[k]) store(k,j.data[k]); });
-      store('mr-custom',Object.assign({},j.data['mr-custom']||{},store('mr-custom')||{}));
-      t.style.color='var(--good)'; t.textContent=`Ripristinate ${Object.keys(inc).length} giornate. Ricarico l'app…`; setTimeout(()=>location.reload(),1200);
+  const rd=new FileReader(); rd.onload=()=>{ try{ const n=mdApply(JSON.parse(rd.result));
+      t.style.color='var(--good)'; t.textContent=`Ripristinate ${n} giornate. Ricarico l'app…`; setTimeout(()=>location.reload(),1200);
     }catch(x){ t.style.color='var(--bad)'; t.textContent='Questo file non è un backup di Matchday Ready.'; } };
   rd.readAsText(f); e.target.value='';
 };
